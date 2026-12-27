@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a crash, connection problem, installer failure, or other unexpected behavior.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If only one skin or Steam window is affected, please use the skin compatibility form.
+        Issues are public. Remove usernames, Steam IDs, local paths, and private URLs from any logs or screenshots.
+  - type: input
+    id: version
+    attributes:
+      label: Steamy Injector version and installation method
+      placeholder: 'v0.1.0, standalone executable'
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows version and Steam channel
+      description: Include the Windows build from winver and whether Steam is on stable or beta.
+      placeholder: 'Windows 11 24H2, build 26100, Steam stable'
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include whether Steam was running before you started Steamy Injector.
+      placeholder: |
+        1. Start Steam and open the Library.
+        2. Launch Steamy Injector.
+        3. Open the tray menu and select ...
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the exact error or tray status if available.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log excerpt
+      description: Enable debug logging in the tray, reproduce the problem, and paste only the relevant redacted lines from steamy-injector.log.
+      render: text

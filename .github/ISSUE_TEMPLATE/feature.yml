@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a new capability or improvement to Steamy Injector.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe your current workflow and what makes it difficult.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How should Steamy Injector behave?
+      description: A concrete example of the desired behavior helps.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: What have you tried so far?

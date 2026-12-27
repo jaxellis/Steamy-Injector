@@ -1,0 +1,54 @@
+name: Skin compatibility
+description: Report CSS or JavaScript that fails to load in a particular Steam window.
+labels: [bug]
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Steamy Injector version and Steam channel
+      placeholder: 'v0.1.0, Steam beta'
+    validations:
+      required: true
+  - type: input
+    id: skin
+    attributes:
+      label: Skin or script
+      description: Give the name, version, and public link if available. Leave out private paths.
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Where are the files loaded from?
+      multiple: true
+      options:
+        - Steam skin folder
+        - Added CSS folder
+        - Added JavaScript folder
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Affected Steam windows
+      multiple: true
+      options:
+        - Library
+        - Friends or chat
+        - Big Picture
+        - Overlay, menus, or dialogs
+        - Notifications
+        - Store or community
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce the problem?
+      description: |
+        Include the affected filenames, CSS and JavaScript toggles, and what you expected to see.
+        Does choosing **Re-inject now** after the window opens change the result?
+        Remove personal details from screenshots and examples.
+    validations:
+      required: true
