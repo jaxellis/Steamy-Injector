@@ -1,0 +1,143 @@
+name: Windows build and release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing tag to build and publish (e.g. v0.1.0). Leave empty for a build only.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
+
+      - name: Check the package version and release tag
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata' }
+          $version = $metadata.packages[0].version
+          if ($env:RELEASE_TAG -and ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $env:RELEASE_TAG -cne "v$version")) {
+            throw "Expected release tag v$version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
+          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+
+      - name: Check formatting and run tests
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) { throw 'Formatting check failed' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { throw 'Clippy failed' }
+          cargo test --locked
+          if ($LASTEXITCODE) { throw 'Rust tests failed' }
+          node --test tests/inject.test.mjs
+
+      - name: Build the standalone executable
+        run: .\scripts\release.ps1
+
+      - name: Install Inno Setup 7.1.1
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest $url -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Inno Setup checksum mismatch'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          $argsList = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dir`""
+          $process = Start-Process $setup -ArgumentList $argsList -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed ($($process.ExitCode))" }
+          "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+
+      - name: Build and test the installer
+        run: |
+          & $env:ISCC /Qp installer\steamy-injector.iss
+          if ($LASTEXITCODE) { throw 'Installer build failed' }
+          .\tests\installer.ps1 -Compiler $env:ISCC
+
+      - name: Package the Windows downloads
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $out = New-Item -ItemType Directory -Path dist -Force
+          $files = @(
+            'target\release\steamy-injector.exe'
+            "target\installer\steamy-injector-$env:VERSION-x64-setup.exe"
+          )
+          $sums = foreach ($file in $files) {
+            $copy = Copy-Item -LiteralPath $file -Destination $out -PassThru
+            $hash = (Get-FileHash -LiteralPath $copy.FullName -Algorithm SHA256).Hash
+            "$($hash.ToLowerInvariant())  $($copy.Name)"
+          }
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), ($sums -join "`n") + "`n", [Text.Encoding]::ASCII)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: steamy-injector-windows-x64
+          path: |
+            dist/steamy-injector.exe
+            dist/steamy-injector-${{ steps.version.outputs.version }}-x64-setup.exe
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && needs.build.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: steamy-injector-windows-x64
+      - name: Publish the tested files as a new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
+          sha256sum --check SHA256SUMS
+          setup="steamy-injector-${TAG#v}-x64-setup.exe"
+          cat > notes.md <<EOF
+          Apply CSS skins and optional JavaScript to Steam from the Windows 11 x64 system tray.
+
+          - **$setup** installs Steamy Injector and adds a Start menu shortcut.
+          - **steamy-injector.exe** runs directly without installation.
+          - **SHA256SUMS** contains the checksums for these GitHub Actions builds.
+
+          Choose **Skins → Add Skin Folder** from the tray to get started. JavaScript is off by default. Only enable scripts you trust.
+
+          [Setup guide and benchmarks](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/README.md)
+          EOF
+          if [[ "$TAG" == v0.1.0 ]]; then
+            echo >> notes.md
+            echo 'The signed tag lists checksums for an earlier local build. Use SHA256SUMS below to verify these downloads.' >> notes.md
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Steamy Injector $TAG" --notes-file notes.md \
+            "$setup" steamy-injector.exe SHA256SUMS
