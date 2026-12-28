@@ -17,30 +17,29 @@ The standalone Rust executable is **98% smaller** than the self-contained
 | Windows x64 | SFP 0.0.72 | Steamy Injector 0.1.0 |
 |---|---:|---:|
 | Self-contained executable | 93.27 MiB | **1.88 MiB** |
-| 100,000 matches of the window title `Steam` | 20.03 ms | **6.90 ms** |
+| 100,000 matches of the window title `Steam` | 17.99 ms | **7.02 ms** |
+| Idle RAM | 52.36 MiB | **8.41 MiB** |
+| RAM during CSS injection | 67.11 MiB | **8.41 MiB** |
+| Idle CPU | **0.000%** | **0.000%** |
+| CPU during CSS injection | 1.852% | **0.058%** |
 
-Sizes use the extracted `SFP_UI.exe` and the release `steamy-injector.exe`. SFP's smaller,
-framework-dependent executable is 67.53 MiB and requires .NET 10. Installer sizes
-and compressed downloads are excluded.
+Sizes compare the extracted `SFP_UI.exe` and the release `steamy-injector.exe`.
+Performance figures are medians of three runs. The title test uses
+[SFP's default rules](https://github.com/PhantomGamers/SFP/blob/0.0.72/SFP/Models/Injection/Config/SfpConfig.cs)
+and Rust's `Skin::pick_client`. Each run discards 30 warm-up batches and
+takes the median of 21 timed batches.
 
-The timing test measures one title with default rules already loaded. It uses
-[SFP's rule definitions and compiled regexes](https://github.com/PhantomGamers/SFP/blob/0.0.72/SFP/Models/Injection/Config/SfpConfig.cs)
-in a C# harness that reproduces the title branch of
-[`ProcessFrame`](https://github.com/PhantomGamers/SFP/blob/0.0.72/SFP/Models/Injection/Injector.cs),
-and calls `Skin::pick_client` directly in Rust. Both must select `libraryroot.custom.css`.
-These timings exclude Steam startup, browser communication, DOM queries and injection.
+RAM and CPU cover the injection workers, excluding Steam, tray UIs and the browser.
+The benchmark runs [SFP's client-frame code](https://github.com/PhantomGamers/SFP/blob/0.0.72/SFP/Models/Injection/Injector.cs)
+and Rust's `Session::process` against a local Steam Library fixture in headless Chromium.
+After 30 warm-ups, each worker waits five seconds, then injects CSS 500 times
+over five seconds. The driver checks the computed style and removes the stylesheet
+after every injection. The test uses a [steamui-watch](https://github.com/beallio/steamui-watch)
+selector. RAM is mean working set sampled every 100 ms. CPU is a percentage of
+total logical CPU capacity. Zero means no measurable CPU time in the sample.
 
-Each result is the median of three runs. Each run discards 30 warm-up batches and
-takes the median of 21 timed batches. Measurements used Windows 11 x64, a Core
-i9-9900K, .NET SDK 10.0.405 and Rust 1.101.0 in release mode.
-
-To reproduce with PowerShell 7, Rust and the .NET 10 SDK, run the following from
-the repository root. The script downloads the pinned SFP source file, verifies its
-SHA-256 and builds the comparison under `target`.
-
-```powershell
-1..3 | ForEach-Object { .\scripts\benchmark.ps1 }
-```
+Run `.\scripts\benchmark.ps1` with PowerShell 7.4+, Rust, .NET 10 SDK and
+Chrome or Edge to rebuild, measure and refresh this section automatically.
 
 ## Install or update
 

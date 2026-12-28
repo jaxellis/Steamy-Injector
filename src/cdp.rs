@@ -984,6 +984,32 @@ mod tests {
         session.run()
     }
 
+    // The external benchmark driver owns the isolated page and verifies each stylesheet.
+    #[test]
+    #[ignore = "driven by scripts/benchmark.ps1"]
+    fn benchmark_css_worker() {
+        let url = std::env::var("BENCH_ENDPOINT").unwrap();
+        let id = std::env::var("BENCH_TARGET").unwrap();
+        let options = Options {
+            js: false,
+            theme: None,
+            ..opts()
+        };
+        let (mut session, _interrupt) = connect(&url, Skin::defaults(), options).unwrap();
+        let info = session
+            .call("Target.getTargetInfo", &json!({"targetId": id}), None)
+            .unwrap();
+        let target = &info["result"]["targetInfo"];
+        assert_eq!(target["url"], "https://steamloopback.host/index.html");
+        assert_eq!(target["title"], "Steam");
+        println!("ready");
+        for line in std::io::stdin().lines() {
+            assert_eq!(line.unwrap(), "inject");
+            session.process(target).unwrap();
+            println!("done");
+        }
+    }
+
     #[test]
     #[cfg(windows)]
     #[ignore = "requires a running Steam debug client with the Library open"]
