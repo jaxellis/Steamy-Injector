@@ -40,8 +40,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Shared {
     cfg: Mutex<Option<Config>>,
     tx: Sender<Cmd>,
-    /// Clone of the live websocket's TCP stream; shutting it down wakes the blocked injector.
-    interrupt: Mutex<Option<TcpStream>>,
+    /// Shared handle to the socket on which the injector is blocked.
+    interrupt: Mutex<Option<Arc<TcpStream>>>,
     status: Mutex<String>,
     /// HWND of the tray window (as usize) that gets `WM_STATUS`.
     notify: AtomicUsize,
@@ -120,7 +120,8 @@ impl Shared {
     /// the socket, so a command can never be missed.)
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
-        if let Some(stream) = lock(&self.interrupt).as_ref() {
+        let interrupt = lock(&self.interrupt).clone();
+        if let Some(stream) = interrupt {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
@@ -151,9 +152,19 @@ pub fn list_skins(cfg: &Config) -> Vec<String> {
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| crate::config::valid_component(name))
         .collect();
     skins.sort_by_cached_key(|s| s.to_lowercase());
     skins
+}
+
+fn is_flag(arg: &str, name: &str) -> bool {
+    arg.starts_with('-')
+        && arg
+            .split_once('=')
+            .map_or(arg, |(flag, _)| flag)
+            .trim_start_matches('-')
+            .eq_ignore_ascii_case(name)
 }
 
 fn launch_args(cfg: &Config) -> Option<Vec<String>> {
@@ -169,29 +180,23 @@ fn launch_args(cfg: &Config) -> Option<Vec<String>> {
         .into_iter()
         .peekable();
     while let Some(arg) = extra.next() {
-        let flag = arg.split('=').next()?.trim_start_matches('-');
-        if arg.starts_with('-') {
-            if flag.eq_ignore_ascii_case("cef-enable-debugging") {
-                continue;
+        if is_flag(&arg, "cef-enable-debugging") {
+            continue;
+        }
+        if is_flag(&arg, "devtools-port") {
+            if !arg.contains('=') && extra.peek().is_some_and(|s| !s.starts_with('-')) {
+                extra.next();
             }
-            if flag.eq_ignore_ascii_case("devtools-port") {
-                if !arg.contains('=') && extra.peek().is_some_and(|s| !s.starts_with('-')) {
-                    extra.next();
-                }
-                continue;
-            }
+            continue;
         }
         args.push(arg);
     }
     Some(args)
 }
 
-fn launch_steam(cfg: &Config) -> bool {
-    let Some(dir) = steam_dir(cfg) else {
-        return false;
-    };
+fn launch_steam(cfg: &Config, dir: &Path) -> bool {
     let mut cmd = Command::new(dir.join("steam.exe"));
-    cmd.current_dir(&dir);
+    cmd.current_dir(dir);
     let Some(args) = launch_args(cfg) else {
         return false;
     };
@@ -244,7 +249,7 @@ impl Worker {
         match cmd {
             Cmd::Quit => return Flow::Quit,
             Cmd::ReloadUi => self.reload_ui = true,
-            Cmd::RestartSteam => return self.restart_steam(),
+            Cmd::RestartSteam => return self.restart_steam(None),
             Cmd::Reconnect => {}
         }
         Flow::Continue
@@ -272,6 +277,18 @@ impl Worker {
         self.wait_or_command(dur).unwrap_or(Flow::Continue)
     }
 
+    fn session_ended(&mut self, reason: &str) -> Option<Flow> {
+        *lock(&self.sh.interrupt) = None;
+        // Shared::send queues the command before shutting down the socket.
+        // Handle that command before publishing any transport error to the tray.
+        if let Ok(cmd) = self.rx.try_recv() {
+            return Some(self.apply(cmd));
+        }
+        dlog!("Disconnected: {reason}");
+        self.sh.set_status("Disconnected from Steam. Retrying…");
+        None
+    }
+
     fn run(mut self) {
         loop {
             if let Flow::Quit = self.drain() {
@@ -294,7 +311,9 @@ impl Worker {
             let Some(pid) = procs.steam else {
                 if !self.startup_done {
                     self.startup_done = true;
-                    if cfg.run_steam_on_start && launch_steam(&cfg) {
+                    if cfg.run_steam_on_start
+                        && steam_dir(&cfg).is_some_and(|dir| launch_steam(&cfg, &dir))
+                    {
                         self.sh.set_status("Starting Steam");
                     }
                 }
@@ -418,8 +437,12 @@ impl Worker {
                     self.reload_ui = false;
                     self.sh.set_status(connected_status);
                     let reason = session.run();
-                    *lock(&self.sh.interrupt) = None;
-                    self.sh.set_status(format!("Disconnected: {reason}"));
+                    drop(session);
+                    match self.session_ended(&reason) {
+                        Some(Flow::Continue) => continue,
+                        Some(Flow::Quit) => return,
+                        None => {}
+                    }
                 }
                 Err(e) => self.sh.set_status(format!("Could not connect: {e}")),
             }
@@ -462,28 +485,30 @@ impl Worker {
             if procs.steam != Some(pid) {
                 return Endpoint::Gone;
             }
-            if procs.webhelper && webhelper_since.is_none() {
-                webhelper_since = Some(Instant::now());
+            if procs.webhelper {
+                webhelper_since.get_or_insert_with(Instant::now);
+            } else {
+                webhelper_since = None;
             }
             let waited_long = webhelper_since.is_some_and(|t| t.elapsed() > ENDPOINT_GRACE);
             let delay = if waited_long {
                 let flag = *has_flag.get_or_insert_with(|| {
                     sys::process_command_line(pid)
                         .and_then(|line| sys::split_args(&line))
-                        .map(|args| {
-                            args.iter()
-                                .any(|s| s.eq_ignore_ascii_case("-cef-enable-debugging"))
-                        })
+                        .map(|args| args.iter().any(|s| is_flag(s, "cef-enable-debugging")))
                 });
                 if flag == Some(false)
-                    && self.sh.config().as_ref() == Some(cfg)
                     && cfg.force_steam_args
                     && self.forced_restarts < MAX_FORCED_RESTARTS
                 {
-                    self.forced_restarts += 1;
-                    self.sh
-                        .set_status("Steam lacks -cef-enable-debugging: restarting it");
-                    return match self.restart_steam() {
+                    // The command-line query can outlive a quit or reconnect.
+                    if let Ok(cmd) = self.rx.try_recv() {
+                        return match self.apply(cmd) {
+                            Flow::Continue => Endpoint::Gone,
+                            Flow::Quit => Endpoint::Quit,
+                        };
+                    }
+                    return match self.restart_steam(Some((cfg, pid, dir))) {
                         Flow::Quit => Endpoint::Quit,
                         Flow::Continue => Endpoint::Restarted,
                     };
@@ -515,15 +540,36 @@ impl Worker {
     }
 
     /// Closes Steam (if running) and starts it again with the debug arguments.
-    fn restart_steam(&mut self) -> Flow {
-        let Some(cfg) = self.sh.config() else {
+    fn restart_steam(&mut self, automatic: Option<(&Config, u32, &Path)>) -> Flow {
+        // Keep the checked settings stable through the shutdown request. A
+        // process or installation change invalidates the earlier flag check.
+        let settings = lock(&self.sh.cfg);
+        let Some(cfg) = settings.as_ref() else {
             return Flow::Continue;
         };
-        if launch_args(&cfg).is_none() {
+        let Some(dir) = steam_dir(cfg) else {
+            self.sh.set_status("Check steam_dir in config.json");
+            return Flow::Continue;
+        };
+        if launch_args(cfg).is_none() {
             self.sh.set_status("Invalid Steam launch settings");
             return Flow::Continue;
         }
         let procs = sys::steam_procs();
+        if let Some((snapshot, pid, root)) = automatic {
+            if snapshot != cfg || root != dir || procs.steam != Some(pid) || !procs.webhelper {
+                return Flow::Continue;
+            }
+            self.forced_restarts += 1;
+        }
+        if procs
+            .steam
+            .is_some_and(|pid| !sys::is_steam_process(pid, &dir))
+        {
+            self.sh
+                .set_status("Cannot verify running Steam installation");
+            return Flow::Continue;
+        }
         self.sh.set_status(if procs.steam.is_some() {
             "Restarting Steam"
         } else {
@@ -531,15 +577,17 @@ impl Worker {
         });
         if procs.steam.is_some() {
             // Never force-kill a PID picked by executable name, even during startup.
-            if steam_dir(&cfg).is_none_or(|dir| {
-                Command::new(dir.join("steam.exe"))
-                    .arg("-shutdown")
-                    .spawn()
-                    .is_err()
-            }) {
+            if Command::new(dir.join("steam.exe"))
+                .arg("-shutdown")
+                .spawn()
+                .is_err()
+            {
                 self.sh.set_status("Could not request Steam shutdown");
                 return Flow::Continue;
             }
+        }
+        drop(settings);
+        if procs.steam.is_some() {
             let deadline = Instant::now() + Duration::from_secs(30);
             while sys::steam_procs().steam.is_some() {
                 if Instant::now() > deadline {
@@ -553,7 +601,11 @@ impl Worker {
                 }
             }
         }
-        if !self.sh.config().is_some_and(|cfg| launch_steam(&cfg)) {
+        if !self
+            .sh
+            .config()
+            .is_some_and(|cfg| steam_dir(&cfg).as_deref() == Some(&dir) && launch_steam(&cfg, &dir))
+        {
             self.sh
                 .set_status("Could not start Steam (check steam_dir in config.json)");
         }
@@ -564,6 +616,29 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_and_restart_agree_on_debug_flag_spellings() {
+        for flag in [
+            "-cef-enable-debugging",
+            "--CEF-ENABLE-DEBUGGING",
+            "-cef-enable-debugging=1",
+        ] {
+            assert!(is_flag(flag, "cef-enable-debugging"));
+            let cfg = Config {
+                steam_launch_args: flag.into(),
+                ..Config::default()
+            };
+            assert_eq!(launch_args(&cfg), launch_args(&Config::default()));
+        }
+        for value in [
+            "cef-enable-debugging",
+            "-cef-enable-debugging-extra",
+            "-name=cef-enable-debugging",
+        ] {
+            assert!(!is_flag(value, "cef-enable-debugging"));
+        }
+    }
 
     #[test]
     fn launch_preserves_quoted_values_and_uses_configured_port() {
@@ -584,6 +659,28 @@ mod tests {
         );
         cfg.cef_port = 0;
         assert!(launch_args(&cfg).is_none());
+    }
+
+    #[test]
+    fn only_unexpected_disconnects_change_the_tray_status() {
+        let (sh, rx) = Shared::new(Some(Config::default()));
+        let mut worker = Worker {
+            sh,
+            rx,
+            reload_ui: false,
+            forced_restarts: 0,
+            startup_done: true,
+        };
+        let reason = "WebSocket protocol error: Connection reset without closing handshake";
+        worker.sh.set_status("Connected to Steam");
+        for cmd in [Cmd::Reconnect, Cmd::ReloadUi] {
+            worker.sh.send(cmd);
+            assert!(matches!(worker.session_ended(reason), Some(Flow::Continue)));
+            assert_eq!(worker.sh.status(), "Connected to Steam");
+        }
+        assert!(worker.reload_ui);
+        assert!(worker.session_ended(reason).is_none());
+        assert_eq!(worker.sh.status(), "Disconnected from Steam. Retrying…");
     }
 
     #[test]

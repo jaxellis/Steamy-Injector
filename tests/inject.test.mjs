@@ -39,7 +39,14 @@ test('popup exception excludes other documents, origins and web patches', () => 
 function page(loading = false) {
   const elements = new Map();
   const listeners = [];
-  const head = { append: el => elements.set(el.id, el), dataset: {} };
+  const appended = [];
+  const head = {
+    append(el) {
+      appended.push(el);
+      elements.set(el.id, el);
+    },
+    dataset: {},
+  };
   const document = {
     readyState: loading ? 'loading' : 'complete',
     head: loading ? null : head,
@@ -59,9 +66,15 @@ function page(loading = false) {
       assert.equal(options.once, true);
       listeners.push(fn);
     },
+    removeEventListener(name, fn) {
+      assert.equal(name, 'DOMContentLoaded');
+      const i = listeners.indexOf(fn);
+      if (i !== -1) listeners.splice(i, 1);
+    },
   });
   return {
-    elements, run, location,
+    appended, elements, run, location,
+    headAvailable() { document.head = head; },
     ready() {
       document.head = head;
       document.readyState = 'interactive';
@@ -116,4 +129,63 @@ test('a delayed folder module cannot run after navigation', () => {
   p.location.href = 'https://example.org/';
   p.ready();
   assert.equal(p.elements.size, 0);
+});
+
+test('the latest request wins when the head appears before DOMContentLoaded', () => {
+  const p = page(true);
+  p.run('js', false, null, false, client, 'old');
+  p.headAvailable();
+  p.run('js', false, null, false, client, 'new');
+  p.ready();
+  assert.equal(p.elements.get('js').textContent, 'new');
+  assert.equal(p.appended.length, 1);
+});
+
+test('an external module is distinct from an empty inline module', () => {
+  const p = page();
+  p.run('js', false, 'https://steamloopback.host/a.js', false, client);
+  p.elements.get('js').textContent = '';
+  p.run('js', false, null, false, client, '');
+  assert.equal(p.elements.get('js').src, undefined);
+});
+
+test('an obsolete page request cannot cancel a pending install on the current page', () => {
+  const p = page(true);
+  p.run('css', true, null, true, client, 'current');
+  p.run('css', true, null, true, 'https://example.org/', 'obsolete');
+  p.ready();
+  assert.equal(p.elements.get('css').textContent, 'current');
+});
+
+test('only the last deferred request per resource runs, for every source pair', () => {
+  for (const css of [false, true]) {
+    for (const web of [false, true]) {
+      for (const first of [undefined, '', 'original']) {
+        for (const last of [undefined, '', 'edited']) {
+          const p = page(true);
+          const url = 'https://steamloopback.host/' + (css ? 'a.css' : 'a.js');
+          const apply = text => p.run('asset', css, text === undefined ? url : null, web, client, text);
+          apply(first);
+          apply(last);
+          p.ready();
+          apply(last);
+          assert.equal(p.appended.length, 1);
+          const el = p.elements.get('asset');
+          assert.equal(el.textContent, last);
+          assert.equal(css ? el.href : el.src, last === undefined ? url : undefined);
+        }
+      }
+    }
+  }
+});
+
+test('failed inline modules may be retried', () => {
+  const p = page();
+  const apply = () => p.run('js', false, null, false, client, 'import "./dependency.js"');
+  apply();
+  const first = p.elements.get('js');
+  first.onerror();
+  apply();
+  assert.ok(p.elements.has('js'));
+  assert.notEqual(p.elements.get('js'), first);
 });

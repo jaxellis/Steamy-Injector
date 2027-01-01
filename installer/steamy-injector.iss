@@ -166,6 +166,8 @@ begin
      not PathEndsWith(Name, '.tmp', True) then exit;
   Digits := Copy(Name, 13, Length(Name) - 16);
   if (Length(Digits) < 1) or (Length(Digits) > 10) then exit;
+  // Rust writes the canonical decimal representation of a nonzero u32 PID.
+  if (Digits[1] = '0') or ((Length(Digits) = 10) and (Digits > '4294967295')) then exit;
   for I := 1 to Length(Digits) do
     if (Digits[I] < '0') or (Digits[I] > '9') then exit;
   Result := True;

@@ -7,7 +7,7 @@
 //!
 //! The session is single-threaded and fully event driven: when nothing is happening the thread sits in a
 //! blocking socket read after the bounded startup checks and delayed scripts finish.
-//! Another thread can end the session at any time by calling `shutdown()` on the cloned stream from `connect`.
+//! Another thread can request cancellation by calling `shutdown()` on the shared stream.
 
 use crate::config::valid_component;
 use crate::folders::Files;
@@ -18,6 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tungstenite::{Error as WsError, Message, WebSocket};
 
@@ -73,13 +74,29 @@ pub fn probe_detail(
     port: u16,
     verify: &dyn Fn(&TcpStream) -> bool,
 ) -> Result<Option<String>, String> {
+    // Windows can take over a second to report a loopback refusal.
+    probe_loopback(port, verify, |addr| {
+        TcpStream::connect_timeout(addr, Duration::from_secs(3))
+    })
+}
+
+fn probe_loopback(
+    port: u16,
+    verify: &dyn Fn(&TcpStream) -> bool,
+    connect: impl Fn(&SocketAddr) -> std::io::Result<TcpStream>,
+) -> Result<Option<String>, String> {
     let mut failure = None;
     for addr in [
         SocketAddr::from(([127, 0, 0, 1], port)),
         SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
     ] {
-        let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
-            continue;
+        let stream = match connect(&addr) {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
+            Err(e) => {
+                failure.get_or_insert_with(|| format!("port check failed ({})", e.kind()));
+                continue;
+            }
         };
         if !verify(&stream) {
             failure = Some("debug port owner is not verified as Steam".into());
@@ -94,7 +111,8 @@ pub fn probe_detail(
 }
 
 fn probe_addr(mut s: TcpStream, addr: SocketAddr) -> Result<String, String> {
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    s.set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
     s.write_all(
         format!(
             "GET /json/version HTTP/1.1\r\nHost: {addr}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
@@ -177,18 +195,37 @@ fn probe_addr(mut s: TcpStream, addr: SocketAddr) -> Result<String, String> {
 }
 
 #[cfg(test)]
-fn connect(ws_url: &str, skin: Skin, opts: Options) -> Result<(Session, TcpStream), String> {
+fn connect(ws_url: &str, skin: Skin, opts: Options) -> Result<(Session, Arc<TcpStream>), String> {
     connect_checked(ws_url, skin, opts, &|_| true)
 }
 
-/// Opens the websocket. Returns the session plus a clone of the socket: calling `shutdown()` on the clone
-/// from any thread makes `Session::run` return immediately.
+// Use the same OS socket handle for the blocking read and its shutdown.
+// A mutex here would prevent the tray from interrupting a blocked reader.
+struct SessionStream(Arc<TcpStream>);
+
+impl Read for SessionStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.as_ref().read(buf)
+    }
+}
+
+impl Write for SessionStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.as_ref().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.as_ref().flush()
+    }
+}
+
+/// Open the websocket and return the stream used to interrupt the session.
 pub fn connect_checked(
     ws_url: &str,
     skin: Skin,
     opts: Options,
     verify: &dyn Fn(&TcpStream) -> bool,
-) -> Result<(Session, TcpStream), String> {
+) -> Result<(Session, Arc<TcpStream>), String> {
     let authority = ws_url
         .strip_prefix("ws://")
         .and_then(|r| r.split('/').next())
@@ -204,9 +241,14 @@ pub fn connect_checked(
         return Err("websocket owner is not verified as Steam".into());
     }
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let interrupt = stream.try_clone().map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let interrupt = Arc::new(stream);
+    let stream = SessionStream(Arc::clone(&interrupt));
     let config = tungstenite::protocol::WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
@@ -242,7 +284,7 @@ struct Job {
 }
 
 pub struct Session {
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<SessionStream>,
     next_id: u64,
     /// Messages received while waiting for a command response.
     queue: VecDeque<Value>,
@@ -255,7 +297,7 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(socket: WebSocket<TcpStream>, skin: Skin, opts: Options) -> Self {
+    fn new(socket: WebSocket<SessionStream>, skin: Skin, opts: Options) -> Self {
         let reload_pending = opts.reload_ui;
         let skin = Rc::new(skin);
         let defaults = std::cell::LazyCell::new(|| Rc::new(Skin::defaults()));
@@ -315,9 +357,7 @@ impl Session {
                 let snapshot = self.call("Target.getTargets", &json!({}), None)?;
                 if let Some(infos) = snapshot["result"]["targetInfos"].as_array() {
                     dlog!("startup check: {} targets", infos.len());
-                    for info in infos {
-                        self.process(info)?;
-                    }
+                    self.apply_snapshot(infos)?;
                 }
                 continue;
             }
@@ -340,9 +380,17 @@ impl Session {
 
     /// `Ok(None)` = timed out (or an unparsable message).
     fn read_msg(&mut self, timeout: Option<Duration>) -> Result<Option<Value>, String> {
-        let timeout = timeout.map(|d| d.max(Duration::from_millis(1)));
+        // Long user intervals exceed the Windows socket timeout range. Wake
+        // early and recompute from the original deadline in discover().
+        let timeout = timeout.map(|d| {
+            d.clamp(
+                Duration::from_millis(1),
+                Duration::from_millis(u32::MAX as u64 - 1),
+            )
+        });
         self.socket
             .get_ref()
+            .0
             .set_read_timeout(timeout)
             .map_err(|e| e.to_string())?;
         match self.socket.read() {
@@ -493,6 +541,32 @@ impl Session {
 
     // -- targets --
 
+    fn apply_snapshot(&mut self, infos: &[Value]) -> Result<(), String> {
+        // Events queued by getTargets precede its reply. Keep detach/destroy
+        // events, but the reply supersedes older metadata for the same id.
+        // Calls below may enqueue newer events. Leave those for the main loop.
+        let ids: std::collections::HashSet<_> = infos
+            .iter()
+            .filter_map(|i| i["targetId"].as_str())
+            .collect();
+        for event in std::mem::take(&mut self.queue) {
+            if matches!(
+                event["method"].as_str(),
+                Some("Target.targetCreated" | "Target.targetInfoChanged")
+            ) && event["params"]["targetInfo"]["targetId"]
+                .as_str()
+                .is_some_and(|id| ids.contains(id))
+            {
+                continue;
+            }
+            self.handle_event(&event)?;
+        }
+        for info in infos {
+            self.process(info)?;
+        }
+        Ok(())
+    }
+
     fn handle_event(&mut self, ev: &Value) -> Result<(), String> {
         match ev["method"].as_str() {
             Some("Target.targetCreated" | "Target.targetInfoChanged") => {
@@ -531,12 +605,14 @@ impl Session {
 
     /// Handle one target (window): theme, optional UI reload, then the matching CSS/JS patch.
     fn process(&mut self, info: &Value) -> Result<(), String> {
-        if info["type"].as_str() != Some("page") {
-            return Ok(());
-        }
         let Some(id) = info["targetId"].as_str() else {
             return Ok(());
         };
+        if info["type"].as_str() != Some("page") {
+            self.pending.retain(|j| j.target != id);
+            self.set_bypass(id, false)?;
+            return Ok(());
+        }
         let title = info["title"].as_str().unwrap_or_default();
         let url = info["url"].as_str().unwrap_or_default();
         let webkit = skin::is_webkit_url(url);
@@ -586,7 +662,7 @@ impl Session {
         if (client || matched)
             && let Some(theme) = &self.opts.theme
         {
-            self.eval_on(id, &js::accent_style(&theme.css, webkit))?;
+            self.eval_on(id, &js::accent_style(&theme.css, webkit, url))?;
         }
         self.inject(id, url, webkit, css, js)
     }
@@ -1101,6 +1177,10 @@ mod tests {
             [7, 14, 21, 28].map(Duration::from_secs)
         );
         assert!(startup_checks(Some(0)).is_empty());
+        assert_eq!(
+            startup_checks(Some(u32::MAX))[3].as_secs(),
+            4 * u64::from(u32::MAX)
+        );
     }
 
     #[test]
@@ -1255,12 +1335,29 @@ mod tests {
     }
 
     #[test]
+    fn only_two_refusals_prove_the_port_closed() {
+        use std::io::ErrorKind::{ConnectionRefused, PermissionDenied, TimedOut};
+        let kinds = [ConnectionRefused, TimedOut, PermissionDenied];
+        for v4 in kinds {
+            for v6 in kinds {
+                let result = probe_loopback(8080, &|_| unreachable!(), |addr| {
+                    Err(if addr.is_ipv4() { v4 } else { v6 }.into())
+                });
+                assert_eq!(
+                    result == Ok(None),
+                    v4 == ConnectionRefused && v6 == ConnectionRefused
+                );
+            }
+        }
+    }
+
+    #[test]
     fn probe_closed_port_is_none() {
         let port = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        assert!(probe(port).is_none());
+        assert_eq!(probe_detail(port, &|_| true), Ok(None));
     }
 
     #[test]
@@ -1509,6 +1606,134 @@ mod tests {
         assert_eq!(bypass.len(), 2);
         assert_eq!(bypass[0].2["enabled"], true);
         assert_eq!(bypass[1].2["enabled"], false);
+    }
+
+    #[test]
+    fn all_two_target_job_transitions_preserve_order_and_deadlines() {
+        let mock = start_mock(vec![], Duration::from_secs(5));
+        let url = probe(mock.port).unwrap();
+        let options = Options {
+            theme: None,
+            css: false,
+            ..opts()
+        };
+        let (mut session, _interrupt) = connect(&url, Skin::defaults(), options).unwrap();
+        // Represent the queue by ordered (target, route) pairs. The two
+        // alternate routes change only the file or only the URL.
+        let routes = [
+            (
+                "Steam",
+                "https://steamloopback.host/",
+                "libraryroot.custom.js",
+            ),
+            (
+                "Steam Big Picture Mode",
+                "https://steamloopback.host/",
+                "bigpicture.custom.js",
+            ),
+            (
+                "Steam",
+                "https://steamloopback.host/x",
+                "libraryroot.custom.js",
+            ),
+        ];
+        let mut states: Vec<Vec<(&str, usize)>> = vec![vec![]];
+        let mut index = 0;
+        while index < states.len() {
+            let state = states[index].clone();
+            index += 1;
+            for id in ["A", "B"] {
+                for action in 0..6 {
+                    let now = Instant::now();
+                    session.pending = state
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(target, route))| Job {
+                            target: target.into(),
+                            file: format!("skins/test/{}", routes[route].2),
+                            url: routes[route].1.into(),
+                            due: now + Duration::from_millis(i as u64),
+                        })
+                        .collect();
+                    let mut next = state.clone();
+                    if !next.contains(&(id, action)) {
+                        next.retain(|&(t, _)| t != id);
+                        if action < routes.len() {
+                            next.push((id, action));
+                        }
+                    }
+                    match action {
+                        3 => session.process(&target(id, "page", "SharedJSContext", routes[0].1)).unwrap(),
+                        4 => session.handle_event(&json!({"method":"Target.targetDestroyed","params":{"targetId":id}})).unwrap(),
+                        5 => session.forget_session(id),
+                        i => session.process(&target(id, "page", routes[i].0, routes[i].1)).unwrap(),
+                    }
+                    assert_eq!(session.pending.len(), next.len());
+                    for (job, &(t, r)) in session.pending.iter().zip(&next) {
+                        assert_eq!(job.target, t);
+                        assert_eq!(job.url, routes[r].1);
+                        assert_eq!(job.file, format!("skins/test/{}", routes[r].2));
+                        if let Some(i) = state.iter().position(|&entry| entry == (t, r)) {
+                            assert_eq!(job.due, now + Duration::from_millis(i as u64));
+                        } else {
+                            assert!(job.due >= now + JS_DELAY);
+                        }
+                    }
+                    if !states.contains(&next) {
+                        states.push(next);
+                    }
+                }
+            }
+        }
+        assert_eq!(states.len(), 1 + 2 * 3 + 2 * 3 * 3);
+        assert!(mock.calls("Runtime.evaluate").is_empty());
+    }
+
+    #[test]
+    fn snapshot_supersedes_earlier_events_without_losing_destruction() {
+        let mock = start_mock(vec![], Duration::from_secs(3));
+        let url = probe(mock.port).unwrap();
+        let (mut session, _interrupt) = connect(&url, Skin::defaults(), opts()).unwrap();
+        let old = target("T", "page", "Steam", "https://steamloopback.host/");
+        session
+            .process(&target(
+                "gone",
+                "page",
+                "Steam",
+                "https://steamloopback.host/",
+            ))
+            .unwrap();
+        session
+            .queue
+            .push_back(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":old}}));
+        session
+            .queue
+            .push_back(json!({"method":"Target.targetDestroyed","params":{"targetId":"gone"}}));
+        session
+            .apply_snapshot(&[target("T", "page", "", "https://example.org/")])
+            .unwrap();
+        assert!(session.queue.is_empty());
+        assert!(session.pending.is_empty());
+        assert!(session.targets.is_empty());
+        assert!(mock.evals("S-T").is_empty());
+    }
+
+    #[test]
+    fn a_target_that_stops_being_a_page_loses_its_job_and_bypass() {
+        let mock = start_mock(vec![], Duration::from_secs(3));
+        let url = probe(mock.port).unwrap();
+        let (mut session, _interrupt) = connect(&url, Skin::defaults(), opts()).unwrap();
+        let other = target("T", "worker", "", "");
+        session
+            .process(&target("T", "page", "Steam", "https://steamloopback.host/"))
+            .unwrap();
+        session.process(&other).unwrap();
+        assert!(session.pending.is_empty());
+        session
+            .process(&target("T", "page", "", "https://steamcommunity.com/"))
+            .unwrap();
+        session.process(&other).unwrap();
+        assert!(!session.targets["T"].bypass_csp);
     }
 
     #[test]

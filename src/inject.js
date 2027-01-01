@@ -1,38 +1,49 @@
 (function (id, css, url, web, expected, inline) {
-  function inject() {
-    if (!document.head) return;
-    // CDP retains the popup creation URL after Steam adopts the opener's document URL.
-    if (location.href !== expected && !(
-        !web && expected.startsWith('about:blank?createflags=') &&
+  function matchesPage() {
+    // CDP can retain the creation URL after a popup adopts the client URL.
+    if (location.href !== expected) {
+      return !web && expected.startsWith('about:blank?createflags=') &&
         self.origin === 'https://steamloopback.host' &&
-        location.origin === self.origin && location.pathname === '/index.html'
-    )) return;
-    if (location.protocol === 'about:' && self.origin !== 'null' &&
-        self.origin !== 'https://steamloopback.host' && self.origin !== 'http://steamloopback.host') return;
+        location.origin === self.origin && location.pathname === '/index.html';
+    }
+    return location.protocol !== 'about:' || self.origin === 'null' ||
+      self.origin === 'https://steamloopback.host' || self.origin === 'http://steamloopback.host';
+  }
+  if (!matchesPage()) return;
+  // Each CDP evaluation is a fresh closure. Supersede its predecessor even
+  // if the head appeared in the meantime and this call can run immediately.
+  const pending = Symbol.for('SteamyInjector.pending.' + id);
+  if (document[pending]) {
+    removeEventListener('DOMContentLoaded', document[pending]);
+    delete document[pending];
+  }
+  function inject() {
+    delete document[pending];
+    if (!document.head || !matchesPage()) return;
     const existing = document.getElementById(id);
+    const tag = css ? (inline !== undefined ? 'style' : 'link') : 'script';
     if (existing) {
-      if (inline !== undefined
-          ? existing.tagName === (css ? 'STYLE' : 'SCRIPT') && existing.textContent === inline
-          : (css ? existing.href : existing.src) === url) return;
+      if (css ? !['STYLE', 'LINK'].includes(existing.tagName) : existing.tagName !== 'SCRIPT') return;
+      const sameKind = existing.tagName === tag.toUpperCase() && (css || existing.type === 'module');
+      const sameSource = inline !== undefined
+        ? (css || !existing.src) && existing.textContent === inline
+        : (css ? existing.rel === 'stylesheet' && existing.href === url : existing.src === url);
+      if (sameKind && sameSource) return;
       existing.remove();
     }
-    if (inline !== undefined) {
-      const el = document.createElement(css ? 'style' : 'script');
-      el.id = id;
-      if (!css) el.type = 'module';
-      el.textContent = inline;
-      document.head.append(el);
-      return;
-    }
-    const el = document.createElement(css ? 'link' : 'script');
+    const el = document.createElement(tag);
     el.id = id;
-    if (css) { el.rel = 'stylesheet'; el.type = 'text/css'; el.href = url; }
-    else { el.type = 'module'; el.src = url; }
+    if (!css) el.type = 'module';
+    if (inline !== undefined) {
+      el.textContent = inline;
+    } else if (css) {
+      el.rel = 'stylesheet'; el.type = 'text/css'; el.href = url;
+    } else el.src = url;
     // Steam's resource server may lag its debug port. A failed link or
     // module must not suppress the next startup pass or manual re-injection.
     el.onerror = () => el.remove();
     document.head.append(el);
-    if (web && typeof SteamClient !== 'undefined' && SteamClient.BrowserView &&
+    if (inline === undefined && web && typeof SteamClient !== 'undefined' && SteamClient.BrowserView &&
         typeof SteamClient.BrowserView.RegisterForMessageFromParent !== 'undefined' &&
         performance.getEntriesByType('navigation')[0]?.type !== 'reload' &&
         !document.head.dataset.steamyInjectorChecked) {
@@ -43,7 +54,8 @@
         });
     }
   }
-  if (document.readyState === 'loading' && (web || !document.head))
+  if (document.readyState === 'loading' && (web || !document.head)) {
+    document[pending] = inject;
     addEventListener('DOMContentLoaded', inject, {once: true});
-  else inject();
+  } else inject();
 })

@@ -513,10 +513,8 @@ fn on_command(hwnd: HWND, app: &App, id: usize, choices: &[Choice]) {
         }
         ID_RUN_STEAM => sh.update_config(|c| c.run_steam_on_start = !c.run_steam_on_start),
         ID_LOGIN => sys::set_run_at_login(!sys::run_at_login()),
-        ID_DEBUG_LOG => {
-            sh.update_config(|c| c.debug_log = !c.debug_log);
-            sh.send(Cmd::Reconnect); // so the log starts with a fresh injection pass
-        }
+        // update_config switches the logger immediately on the live session.
+        ID_DEBUG_LOG => sh.update_config(|c| c.debug_log = !c.debug_log),
         ID_OPEN_SKINS => {
             if let Some(dir) = sh.config().as_ref().and_then(steam::steam_dir) {
                 let skins = dir.join("steamui").join("skins");
@@ -623,6 +621,44 @@ fn tray_icon() -> HICON {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_log_toggle_keeps_session() {
+        // Exercise the actual tray command with isolated settings and logger.
+        // APPDATA and the logging flag are process-wide.
+        const CHILD: &str = "STEAMY_TEST_DEBUG_LOG_TOGGLE";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("steamy-log-test-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ui::tests::debug_log_toggle_keeps_session"])
+                .env(CHILD, &dir)
+                .env("APPDATA", &dir)
+                .output()
+                .unwrap();
+            let logged = dir.join("Steamy Injector/steamy-injector.log").is_file();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            assert!(logged);
+            return;
+        }
+        assert_eq!(std::env::var_os(CHILD), std::env::var_os("APPDATA"));
+        let (shared, rx) = Shared::new(Some(Config::default()));
+        let app = App { shared, icon: 0 };
+        for enabled in [true, false] {
+            on_command(null_mut(), &app, ID_DEBUG_LOG, &[]);
+            assert_eq!(crate::dbg_log::enabled(), enabled);
+            assert_eq!(Config::load().unwrap().debug_log, enabled);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
+    }
 
     #[test]
     fn timing_menus_show_custom_delay_and_automatic_retries() {

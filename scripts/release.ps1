@@ -15,10 +15,15 @@ try {
     if ($LASTEXITCODE) { throw 'Release build failed' }
 
     $bytes = [IO.File]::ReadAllBytes((Join-Path $repo 'target\release\steamy-injector.exe'))
-    foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
-        $text = $encoding.GetString($bytes)
+    # UTF-16 strings in a byte stream can begin at either alignment.
+    foreach ($text in @(
+        [Text.Encoding]::UTF8.GetString($bytes)
+        [Text.Encoding]::Unicode.GetString($bytes)
+        [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
+    )) {
+        $normalized = $text.Replace('/', '\')
         foreach ($path in $paths) {
-            if ($path -and $text.IndexOf($path, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            if ($path -and $normalized.IndexOf($path.Replace('/', '\'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 throw 'Release executable contains a local path'
             }
         }

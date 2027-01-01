@@ -137,10 +137,12 @@ After these checks and any delayed scripts finish, the connected worker blocks u
 
 - Steamy Injector creates `%APPDATA%\Steamy Injector\config.json` on first run. Settings are saved via a temporary file in the same folder.
 - The tray option "Run Steamy Injector at login" controls the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Steamy Injector` registry entry.
-- Enabling debug logging writes `%APPDATA%\Steamy Injector\steamy-injector.log`. The log starts over at approximately 2 MiB.
+- Debug logging switches on or off immediately without reconnecting. The log at `%APPDATA%\Steamy Injector\steamy-injector.log` includes disconnect details and starts over at approximately 2 MiB. To capture a fresh injection pass, enable logging and choose **Re-inject now**.
 
 After editing the settings, use "Re-inject now". If Steamy Injector cannot read or validate the file, it pauses
 injection and automatic restarts. Fix the file and choose "Re-inject now" to resume.
+Omitted keys use their defaults. Unknown keys, repeated folder paths in one list, invalid selections and
+positional arrays in place of folder objects are rejected. Skin names are literal, including leading spaces.
 
 ## config.json
 
@@ -170,7 +172,8 @@ Only install skins you trust. JavaScript is off by default. Enabling it lets ski
 matching Steam pages. A matched web page with an enabled resource can have its content security policy
 bypassed for skin loading. Steamy Injector requests that the browser restore enforcement when the target stops matching.
 
-For regular Steam skins, rules come from `skin.json`, then `config.json` (Millennium) or built-in defaults.
+For regular Steam skins, rules come from `skin.json`. Only when it is absent does Steamy Injector try
+`config.json` (Millennium). Unreadable, malformed or oversized manifests use the built-in defaults.
 Use literal relative paths such as `css/main.css` in the skin. Parent paths and absolute paths are rejected.
 The special value `skins/steamui` selects a subfolder named `steamui`. Settings and rule files are limited
 to 1 MiB each. A skin can supply up to 512 rules with patterns up to 4096 bytes each.

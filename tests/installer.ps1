@@ -103,14 +103,17 @@ try {
     Invoke-Setup $setup "/DIR=`"$custom`"" -ExpectFailure
     Assert-Condition ((Get-Content "$custom\steamy-injector.exe") -eq 'unrelated') 'Overwrote foreign executable'
     Rename-Item -LiteralPath "$custom\steamy-injector.exe" -NewName 'notes.txt'
-    Set-Content -LiteralPath $config, $log, $temp, "$data\config.json.mine.tmp", "$data\skin.css" -Value 'fixture'
+    $unrelated = @("$data\config.json.mine.tmp", "$data\skin.css", "$data\config.json.01.tmp",
+                   "$data\config.json.0.tmp", "$data\config.json.4294967296.tmp")
+    $owned = @($config, $log, $temp, "$data\config.json.4294967295.tmp")
+    Set-Content -LiteralPath ($owned + $unrelated) -Value 'fixture'
     Invoke-Setup $setup "/DIR=`"$custom`""
     Invoke-Setup $uninstall '/PURGE=1'
     Assert-Uninstalled
-    foreach ($path in @($config, $log, $temp)) {
+    foreach ($path in $owned) {
         Assert-Condition (-not (Test-Path $path)) "Left behind $path"
     }
-    foreach ($path in @("$custom\notes.txt", "$data\config.json.mine.tmp", "$data\skin.css")) {
+    foreach ($path in (@("$custom\notes.txt") + $unrelated)) {
         Assert-Condition (Test-Path $path) "Deleted unrelated file $path"
     }
     Write-Host 'Foreign executable refusal and selective cleanup passed.'

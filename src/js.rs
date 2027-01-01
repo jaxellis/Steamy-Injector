@@ -61,29 +61,11 @@ pub fn accent_css(colors: &[String; 7]) -> String {
     css
 }
 
-const ACCENT: &str = r#"(function () {
-  function injectAcc() {
-    if (!document.head) return;
-    const css = __CSS__;
-    let el = document.getElementById('SystemAccentColorInjection');
-    if (el && el.tagName === 'STYLE') {
-      if (el.textContent !== css) el.textContent = css;
-      return;
-    }
-    el = document.createElement('style');
-    el.id = 'SystemAccentColorInjection';
-    el.textContent = css;
-    document.head.append(el);
-  }
-  if (document.readyState === 'loading' && (__WEBKIT__ || !document.head)) addEventListener('DOMContentLoaded', injectAcc, {once: true});
-  else injectAcc();
-})();"#;
-
-/// (Re)creates the `<style id="SystemAccentColorInjection">` element.
-pub fn accent_style(css: &str, webkit: bool) -> String {
-    ACCENT
-        .replace("__WEBKIT__", if webkit { "true" } else { "false" })
-        .replace("__CSS__", &lit(css))
+/// Use the same navigation and deferred-install guards as inline skin styles.
+pub fn accent_style(css: &str, webkit: bool, page_url: &str) -> String {
+    let expected = lit(page_url);
+    let content = lit(css);
+    format!(r#"{INJECT}("SystemAccentColorInjection",true,null,{webkit},{expected},{content});"#)
 }
 
 /// One evaluation for all candidates. An invalid selector skips only its own rule.
@@ -143,7 +125,7 @@ mod tests {
         let css = accent_css(&c);
         assert!(css.starts_with(":root { --SystemAccentColor: #000000; "));
         assert!(css.contains("--SystemAccentColorDark3: #000006; }"));
-        let js = accent_style(&css, false);
+        let js = accent_style(&css, false, "https://steamloopback.host/");
         assert!(js.contains("SystemAccentColorInjection"));
         assert!(!js.contains("__"));
     }

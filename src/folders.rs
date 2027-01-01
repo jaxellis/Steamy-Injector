@@ -8,14 +8,36 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderList {
     pub paths: Vec<PathBuf>,
     pub active: Option<usize>,
 }
 
 impl FolderList {
+    // Serde's derived struct decoder also accepts positional arrays. A saved
+    // folder selection must name its fields so an index can't change meaning.
+    pub fn from_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = FolderList;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a folder settings object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<FolderList, M::Error> {
+                FolderList::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        d.deserialize_map(Object)
+    }
+
     pub fn valid(&self) -> bool {
-        self.active.is_none_or(|i| i < self.paths.len()) && self.paths.iter().all(|p| local_path(p))
+        let mut seen = std::collections::HashSet::new();
+        self.active.is_none_or(|i| i < self.paths.len())
+            && self.paths.iter().all(|p| local_path(p) && seen.insert(p))
     }
 
     pub fn selected(&self) -> Option<&Path> {
@@ -35,7 +57,7 @@ impl FolderList {
     }
 
     pub fn remove_active(&mut self) {
-        if let Some(i) = self.active.take() {
+        if let Some(i) = self.active.take().filter(|&i| i < self.paths.len()) {
             self.paths.remove(i);
         }
     }
@@ -163,6 +185,63 @@ mod tests {
         fs::remove_file(&web).unwrap();
         assert!(!load(&dir, false).contains_key("webkit.js"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_three_folder_state_is_closed_under_menu_operations() {
+        let paths = ["A", "B", "C"].map(|s| std::env::temp_dir().join(s));
+        let mut states = vec![FolderList::default()];
+        let mut index = 0;
+        while index < states.len() {
+            let list = states[index].clone();
+            index += 1;
+            assert!(list.valid());
+            let mut add_state = |next| {
+                if !states.contains(&next) {
+                    states.push(next);
+                }
+            };
+            for path in &paths {
+                let mut next = list.clone();
+                next.select_or_add(path.clone());
+                assert_eq!(next.selected(), Some(path.as_path()));
+                assert_eq!(
+                    next.paths.len(),
+                    list.paths.len() + usize::from(!list.paths.contains(path))
+                );
+                add_state(next);
+            }
+            let mut removed = list.clone();
+            removed.remove_active();
+            assert_eq!(removed.selected(), None);
+            assert!(
+                removed.paths.iter().eq(list
+                    .paths
+                    .iter()
+                    .filter(|p| Some(p.as_path()) != list.selected()))
+            );
+            add_state(removed);
+            let mut reset = list;
+            reset.active = None;
+            add_state(reset);
+        }
+        // Ordered subsets of length k, with k+1 choices including None.
+        assert_eq!(states.len(), 1 + 3 * 2 + 6 * 3 + 6 * 4);
+        let duplicates = FolderList {
+            paths: vec![paths[0].clone(); 2],
+            active: Some(0),
+        };
+        assert!(!duplicates.valid());
+    }
+
+    #[test]
+    fn forgetting_a_stale_selection_is_safe() {
+        let mut list = FolderList {
+            paths: vec![],
+            active: Some(0),
+        };
+        list.remove_active();
+        assert_eq!(list, FolderList::default());
     }
 
     #[test]

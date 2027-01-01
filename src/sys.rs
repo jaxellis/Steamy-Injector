@@ -284,26 +284,27 @@ fn peer_pid(stream: &TcpStream) -> Option<u32> {
     None
 }
 
+pub fn is_steam_process(pid: u32, install: &std::path::Path) -> bool {
+    process_path(pid).is_some_and(|path| {
+        path.as_os_str()
+            .eq_ignore_ascii_case(install.join("steam.exe").as_os_str())
+    })
+}
+
 pub fn steam_peer(stream: &TcpStream, steam_pid: u32, install: &std::path::Path) -> bool {
     let Some(pid) = peer_pid(stream) else {
         return false;
     };
-    let Some(steam) = process_path(steam_pid) else {
-        return false;
-    };
-    if !steam
-        .as_os_str()
-        .eq_ignore_ascii_case(install.join("steam.exe").as_os_str())
-    {
+    if !is_steam_process(steam_pid, install) {
         return false;
     }
     if pid == steam_pid {
         return true;
     }
-    let (Some(root), Some(helper)) = (steam.parent(), process_path(pid)) else {
+    let Some(helper) = process_path(pid) else {
         return false;
     };
-    let bin = root.join("bin");
+    let bin = install.join("bin");
     helper
         .file_name()
         .is_some_and(|s| s.eq_ignore_ascii_case("steamwebhelper.exe"))

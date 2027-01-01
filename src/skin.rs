@@ -127,6 +127,9 @@ struct MillenniumPatch {
 
 /// Parses a JSON *object* (serde would also accept a bare array for an all-default struct).
 fn parse_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if bytes.len() as u64 > MAX_SKIN_BYTES {
+        return None;
+    }
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return None;
@@ -134,11 +137,11 @@ fn parse_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     serde_json::from_slice(bytes).ok()
 }
 
-fn read_skin_file(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
+fn read_skin_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_SKIN_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX_SKIN_BYTES).then_some(bytes)
+    file.take(MAX_SKIN_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn blank(s: &Option<String>) -> bool {
@@ -156,13 +159,17 @@ impl Skin {
     /// Reads `skin.json`, else Millennium's `config.json`, else the built-in defaults.
     /// A file that can't be parsed also falls back to the defaults.
     pub fn load(skin_dir: &Path) -> Self {
-        if let Some(bytes) = read_skin_file(&skin_dir.join("skin.json")) {
-            return Self::from_skin_json(&bytes).unwrap_or_else(Self::defaults);
+        // Only absence permits the second manifest to supply script routes.
+        match read_skin_file(&skin_dir.join("skin.json")) {
+            Ok(bytes) => Self::from_skin_json(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                read_skin_file(&skin_dir.join("config.json"))
+                    .ok()
+                    .and_then(|bytes| Self::from_millennium_json(&bytes))
+            }
+            Err(_) => None,
         }
-        if let Some(bytes) = read_skin_file(&skin_dir.join("config.json")) {
-            return Self::from_millennium_json(&bytes).unwrap_or_else(Self::defaults);
-        }
-        Self::defaults()
+        .unwrap_or_else(Self::defaults)
     }
 
     pub fn from_skin_json(bytes: &[u8]) -> Option<Self> {
@@ -321,6 +328,9 @@ fn build_defaults() -> Vec<Patch> {
             "friends.custom.js",
         ),
         Patch::new(r"Menu(?:\b|$)", LIB_CSS, LIB_JS),
+        // CEF can report only the creation URL as the title while a transient
+        // menu is open. Its body is available before the title change event.
+        Patch::new(".ContextMenuPopupBody", LIB_CSS, LIB_JS),
         // Steam dialogs (settings, game properties, ...)
         Patch::new(".ModalDialogPopup", LIB_CSS, LIB_JS),
         // Sign-in page
@@ -365,7 +375,7 @@ mod tests {
     #[test]
     fn default_patches_all_compile() {
         let d = default_patches();
-        assert_eq!(d.len(), 16);
+        assert_eq!(d.len(), 17);
         for p in d {
             assert!(
                 p.is_selector() || p.regex.is_some(),
@@ -451,8 +461,56 @@ mod tests {
         assert_eq!(p.css, "friends.custom.css");
         assert_eq!(
             asked,
-            vec![".friendsui-container,.ModalDialogPopup,.FullModalOverlay"]
+            vec![".friendsui-container,.ContextMenuPopupBody,.ModalDialogPopup,.FullModalOverlay"]
         );
+    }
+
+    #[test]
+    fn transient_menu_matches_before_cef_reports_its_title() {
+        let skin = Skin::defaults();
+        let url = "about:blank?createflags=4538634&pid=0";
+        let menu = skin
+            .pick_client(url, url, &mut |selectors| {
+                selectors.iter().position(|s| *s == ".ContextMenuPopupBody")
+            })
+            .unwrap();
+        assert_eq!(menu.css, "libraryroot.custom.css");
+        assert_eq!(menu.js, "libraryroot.custom.js");
+        assert!(skin.pick_client(url, url, &mut no_query).is_none());
+    }
+
+    #[test]
+    fn selector_batch_equals_first_match_for_every_six_rule_order() {
+        // Each position is a title hit/miss or selector hit/miss. Compare
+        // the identity of the returned patch, including duplicate patterns.
+        let rules = ["^Steam$", "^Other$", ".present", ".absent"].map(|p| Patch::new(p, "", ""));
+        for mut code in 0..4usize.pow(6) {
+            let mut patches = Vec::new();
+            let mut first = None;
+            for i in 0..6 {
+                let kind = code % 4;
+                code /= 4;
+                if kind == 0 || kind == 2 {
+                    first.get_or_insert(i);
+                }
+                patches.push(rules[kind].clone());
+            }
+            let skin = Skin {
+                patches,
+                millennium: false,
+            };
+            let mut calls = 0;
+            let picked =
+                skin.pick_client("Steam", "https://steamloopback.host/", &mut |selectors| {
+                    calls += 1;
+                    selectors.iter().position(|&p| p == ".present")
+                });
+            assert!(calls <= 1);
+            assert_eq!(
+                picked.map(std::ptr::from_ref),
+                first.map(|i| &skin.patches[i] as *const Patch)
+            );
+        }
     }
 
     #[test]
@@ -623,7 +681,7 @@ mod tests {
     fn load_prefers_skin_json_then_millennium_then_defaults() {
         let dir = std::env::temp_dir().join(format!("steamy-injector-skin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(Skin::load(&dir).patches.len(), 16);
+        assert_eq!(Skin::load(&dir).patches.len(), default_patches().len());
         std::fs::write(
             dir.join("config.json"),
             br#"{"patch":[{"url":"^X$","css":"x.css"}]}"#,
@@ -631,6 +689,14 @@ mod tests {
         .unwrap();
         let s = Skin::load(&dir);
         assert!(s.millennium && s.patches.len() == 1);
+        for size in [MAX_SKIN_BYTES, MAX_SKIN_BYTES + 1] {
+            let mut bytes = br#"{"Patches":[]}"#.to_vec();
+            bytes.resize(size as usize, b' ');
+            std::fs::write(dir.join("skin.json"), bytes).unwrap();
+            let skin = Skin::load(&dir);
+            assert!(!skin.millennium);
+            assert_eq!(skin.patches.is_empty(), size == MAX_SKIN_BYTES);
+        }
         std::fs::write(dir.join("skin.json"), br#"{"Patches":[]}"#).unwrap();
         let s = Skin::load(&dir);
         assert!(!s.millennium && s.patches.is_empty());
